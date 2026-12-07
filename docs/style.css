@@ -1092,3 +1092,33 @@ nav {
     font-size: 1rem;
   }
 }
+
+.post pre {
+  padding: 1rem 1.25rem;
+  overflow-x: auto;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.post pre code {
+  padding: 0;
+  background: none;
+}
+
+.post .table-wrap {
+  overflow-x: auto;
+}
+
+.post table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.post th,
+.post td {
+  padding: 0.7rem 0.8rem;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
