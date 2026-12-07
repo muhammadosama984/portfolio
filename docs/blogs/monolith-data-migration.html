@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Migrating Live Merchants Off a Monolith Without Losing Their Orders - Muhammad Osama</title>
+    <meta name="description" content="Lessons from moving live merchant data from a monolith to a new integration platform: batching, cursor pagination, idempotency and queue buffering." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <meta name="theme-color" content="#070a12" />
+    <link rel="stylesheet" href="../style.css" />
+  </head>
+  <body>
+    <nav>
+      <div class="container nav-container">
+        <div class="logo">Muhammad Osama</div>
+        <ul class="navbar">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../projects.html">Projects</a></li>
+          <li><a class="active" href="../blogs.html">Blogs</a></li>
+          <li><a href="../contact.html">Contact</a></li>
+        </ul>
+      </div>
+    </nav>
+
+    <main class="container">
+      <article class="post">
+        <a class="post-back" href="../blogs.html">&larr; All blogs</a>
+
+        <header class="post-header"><p class="post-meta">December 8, 2026 &middot; 8 min read</p><h1>Migrating Live Merchants Off a Monolith Without Losing Their Orders</h1><p class="post-lede">What a data migration teaches you when the source system refuses to sit still.</p></header>
+<p>Moving data between two databases sounds like a script: read here, write there. That holds until the data belongs to merchants who are selling while you move it.</p>
+<p>At Rewaa I designed and built the system that moved tenant data for sales-channel integrations from our v1 monolith to the v2 integration platform, and from MySQL 5 to MySQL 8. This is what broke, what I considered, and what I chose.</p>
+<div class="callout"><strong>The short version:</strong> migrate one tenant at a time, parents before children, in resumable batches. For merchants who never stop receiving orders, hold the new orders in a queue and replay them afterwards.</div>
+<figure><img src="../images/migration-overview.svg" alt="The v1 monolith on MySQL 5 is read by a migration service that writes into the v2 integration database on MySQL 8." width="720" height="200" /><figcaption>The source stays in use the whole time.</figcaption></figure>
+
+<h2>The shape of a migration</h2>
+<p>Each tenant goes through three steps:</p>
+<ul>
+<li><strong>Migrate the data,</strong> table by table, in dependency order.</li>
+<li><strong>Register webhooks</strong> with the sales channel, so order create and update events reach the new platform.</li>
+<li><strong>Mark the tenant complete,</strong> recording it in a cache so the system knows it has moved.</li>
+</ul>
+<p>The order of tables matters. An order item cannot be inserted before its order exists, and nothing makes sense before the subscription that owns it.</p>
+<figure><img src="../images/migration-order.svg" alt="Nine migration steps in sequence: subscription, credentials, location links, our products, channel products, order settings, orders, order items and item errors." width="720" height="335" /><figcaption>Parents first, children after.</figcaption></figure>
+<p>Per-tenant migration also limits the damage. A bad record affects one merchant's run, not everyone's.</p>
+
+<h2>One handler per table, built by a factory</h2>
+<p>The tables did not share rules. Each needed its own field mapping, and some needed extra checks because v1 was missing database constraints that v2 enforces. One large function with a branch per table would have become unreadable quickly.</p>
+<p>So each table got its own class behind a common interface, and a factory picks one from an enum. A simplified sketch:</p>
+<pre><code>enum Entity { Subscription, Product, Order, OrderItem }
+
+interface Migrator {
+  readBatch(tenantId: string, afterId: number): Promise&lt;Row[]&gt;;
+  map(row: Row): TargetRow;
+  write(rows: TargetRow[]): Promise&lt;void&gt;;
+}
+
+const migrators: Record&lt;Entity, () =&gt; Migrator&gt; = {
+  [Entity.Subscription]: () =&gt; new SubscriptionMigrator(),
+  [Entity.Product]: () =&gt; new ProductMigrator(),
+  [Entity.Order]: () =&gt; new OrderMigrator(),
+  [Entity.OrderItem]: () =&gt; new OrderItemMigrator(),
+};
+
+const createMigrator = (entity: Entity) =&gt; migrators[entity]();</code></pre>
+<p>The batching loop is written once and does not know which table it is moving. Adding a table means adding a class and one line in the factory, and a mapping bug stays inside one file.</p>
+
+<h2>Problem 1: memory spikes slowed down everything else</h2>
+<p>Early runs pushed memory up on AWS, and the load was heavy enough to slow unrelated parts of the product. A migration that hurts live customers is already failing, even if every row arrives.</p>
+<div class="table-wrap"><table><thead><tr><th>Option</th><th>Why or why not</th></tr></thead><tbody><tr><td>Read each table in one go</td><td>Simple, but memory grows with the tenant, and one error can lose all the progress.</td></tr><tr><td>Use bigger instances</td><td>Buys headroom, but the largest tenant still sets the limit and the database load stays.</td></tr><tr><td><strong>Process in batches</strong> (chosen)</td><td>Memory stays bounded, transactions stay small, and a failure points to a small set of rows.</td></tr></tbody></table></div>
+<p>The last point was a bonus. Batches made odd records much easier to find.</p>
+
+<h2>Problem 2: the further we got, the slower it ran</h2>
+<p>My first batching used <code>OFFSET</code> and <code>LIMIT</code>. It was the wrong choice. <code>OFFSET 1000000 LIMIT 500</code> makes the database walk past a million rows before returning any, so each batch costs more than the one before. Rows added or deleted between batches can also shift the window, so records get skipped or read twice.</p>
+<p>I replaced it with cursor (keyset) pagination: remember the last id and ask for what comes after it.</p>
+<pre><code>SELECT * FROM orders
+WHERE tenant_id = ? AND id &gt; ?
+ORDER BY id
+LIMIT ?;</code></pre>
+<figure><img src="../images/offset-vs-cursor.svg" alt="With offset, all earlier rows are scanned and discarded. With a cursor, the index jumps straight to the last id seen." width="720" height="250" /><figcaption>With a suitable index, batch 10,000 costs about the same as batch 1.</figcaption></figure>
+<p>It has limits. You need a unique, ordered column with an index that matches the query, and you cannot jump to an arbitrary page. A migration only ever moves forward, so neither was a problem. GitLab's <a href="https://docs.gitlab.com/development/database/pagination_performance_guidelines/">pagination guidelines</a> make the same point: keyset is faster for deep pages, but not a drop-in replacement.</p>
+
+<h2>Problem 3: failures halfway through</h2>
+<p>With enough rows, something will fail: a bad record, a constraint, a dropped connection. The question is what a second attempt does.</p>
+<div class="table-wrap"><table><thead><tr><th>Option</th><th>Why or why not</th></tr></thead><tbody><tr><td>One transaction per tenant</td><td>All or nothing, but huge transactions hold locks for a long time and a late error throws away hours.</td></tr><tr><td>Delete and start again</td><td>Easy to reason about, slow for large merchants.</td></tr><tr><td><strong>Retry with idempotent writes</strong> (chosen)</td><td>Running the same batch twice gives the same result, so retrying is safe.</td></tr></tbody></table></div>
+<figure><img src="../images/batch-retry.svg" alt="Batches one and two are committed, batch three failed and is retried, batch four is waiting." width="720" height="205" /><figcaption>A retry should be boring.</figcaption></figure>
+<p>Idempotency is what makes retries usable. It needs a stable way to recognise a row that has already arrived, such as a unique key carried over from the source.</p>
+
+<h2>Problem 4: duplicate orders</h2>
+<p>v1 allowed some users to end up with two orders carrying the same order number. v2 does not allow it. Rejecting the duplicates would lose records, and picking one blindly could throw away the copy with an invoice attached.</p>
+<p>I did it in two stages. A script renamed the duplicate to <code>orderNumber-1</code> so that everything could be migrated. A second script then cleaned up in v2, with a firm rule: never delete an order that has an invoice or is in a later status.</p>
+<figure><img src="../images/duplicate-orders.svg" alt="Two v1 orders share number 1001. In v2 the invoiced copy keeps the number and the other becomes 1001-1." width="720" height="185" /><figcaption>Move first without losing anything, then decide what to remove.</figcaption></figure>
+
+<h2>Problem 5: merchants who never stop selling</h2>
+<p>This was the hardest one. A migration could take one to two hours for a large merchant, and a handful of them, with very large order histories, had no quiet window that long.</p>
+<p>The run failed like this: orders were copied, new ones kept arriving, and then the order item step found items whose order did not exist in v2. The foreign key rejected them.</p>
+<div class="table-wrap"><table><thead><tr><th>Option</th><th>Why or why not</th></tr></thead><tbody><tr><td>Wait for a quiet window</td><td>There wasn't one.</td></tr><tr><td>Remove the webhooks during the migration</td><td>If the run failed, we would need a script to re-sync the missed orders into v1, legacy code we were retiring.</td></tr><tr><td><strong>Buffer new orders in a queue</strong> (chosen)</td><td>Orders are held, not parsed into the database, then replayed into v2.</td></tr></tbody></table></div>
+<figure><img src="../images/order-buffering.svg" alt="During migration new orders go to a temporary queue. Afterwards they are redriven into the v2 order flow." width="720" height="265" /><figcaption>The source stops changing, and no order is thrown away.</figcaption></figure>
+<p>The trade-off is that those orders show up late. That was acceptable for a short window, and far better than losing them. We built this only for the few merchants who needed it, and no orders were lost.</p>
+
+<h2>Problem 6: the ORM was doing more than I asked</h2>
+<p>Some steps were slow for no obvious reason. Logging the SQL the ORM actually ran showed extra queries the migration did not need. Removing them cut latency. The ORM is a good tool, but I no longer assume I know what it sends.</p>
+
+<h2>How this compares with other companies</h2>
+<p>Reading other teams' write-ups helps put these choices in context.</p>
+<ul>
+<li><strong>Stripe</strong> describes a <a href="https://stripe.com/blog/online-migrations">four-phase dual-writing pattern</a>: write to old and new, move reads, move writes, then remove the old data. They compare both read paths before switching.</li>
+<li><strong>Shopify</strong> <a href="https://shopify.engineering/mysql-database-shard-balancing-terabyte-scale">moves shops between MySQL shards</a> by copying rows while following the binlog to replicate ongoing changes, with a short cutover.</li>
+<li><strong>GitHub's gh-ost</strong>, a schema migration tool, is <a href="https://github.com/github/gh-ost/blob/master/doc/throttle.md">built to be throttled</a> so it backs off when production needs the capacity.</li>
+</ul>
+<p>Our case was different: a one-time move into a new schema, tenant by tenant. Buffering orders for a few merchants was much less machinery than dual writes or log-based replication. If I did it again, I would borrow two ideas: an automated comparison of source and target for every tenant, and throttling based on database health.</p>
+
+<h2>What I learned</h2>
+<ul>
+<li><strong>Test with your biggest tenant.</strong> Averages hide the problems.</li>
+<li><strong>Design for the second run.</strong> Resuming and retrying belong in the first version.</li>
+<li><strong>Old data breaks new rules.</strong> Look for duplicates and orphans before the new constraints find them.</li>
+<li><strong>Read the SQL.</strong> Especially the SQL you did not write.</li>
+<li><strong>Choose by how it fails.</strong> The queue won because a failed run was easier to recover from.</li>
+<li><strong>Protect the live system.</strong> A migration is a guest in production.</li>
+</ul>
+      </article>
+    </main>
+
+    <footer class="main-footer">
+      <div class="footer-bottom">
+        <div class="container">
+          <p>&copy; 2025 Muhammad Osama. Made with ❤️ and lots of coffee.</p>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
