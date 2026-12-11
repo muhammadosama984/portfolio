@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>I Stopped Prompting and Started Planning. My Claude Code PRs Got Easier to Review. - Muhammad Osama</title>
+    <meta name="description" content="How I use Claude Code: plan first, Opus to plan and Sonnet to build, handoff notes between context windows, worktrees and short feature notes." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <meta name="theme-color" content="#070a12" />
+    <link rel="stylesheet" href="../style.css" />
+  </head>
+  <body>
+    <nav>
+      <div class="container nav-container">
+        <div class="logo">Muhammad Osama</div>
+        <ul class="navbar">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../projects.html">Projects</a></li>
+          <li><a class="active" href="../blogs.html">Blogs</a></li>
+          <li><a href="../contact.html">Contact</a></li>
+        </ul>
+      </div>
+    </nav>
+
+    <main class="container">
+      <article class="post">
+        <a class="post-back" href="../blogs.html">&larr; All blogs</a>
+
+        <header class="post-header"><p class="post-meta">December 11, 2026 &middot; 7 min read</p><h1>I Stopped Prompting and Started Planning. My Claude Code PRs Got Easier to Review.</h1><p class="post-lede">Plan first, write notes for the next session, and keep your pull requests easy to review.</p></header>
+<p>When I started with Claude Code I did what most people do: describe the feature, watch it write code, and fix whatever looked wrong. Sometimes it worked. Often I ended up reviewing a pull request I could not follow, for code I had not really decided on.</p>
+<p>What changed was not the tool. I moved my effort to the step before the code, and I started leaving written notes for whoever works on the code next, including a future Claude session. This is the workflow I use now.</p>
+<div class="callout"><strong>The short version:</strong> plan first and make the plan good, let a cheaper model carry it out, interrupt early, and write a note for every feature so the next session starts with context.</div>
+
+<h2>The loop</h2>
+<p>Every piece of work follows the same five steps.</p>
+<figure><img src="../images/cc-loop.svg" alt="Five steps in a row: plan, review, implement, write notes, open a pull request." width="720" height="190" /><figcaption>If the plan is wrong, I fix the plan, not the code.</figcaption></figure>
+<p>It looks slow, but the time goes where it is cheapest. A mistake in a plan costs a sentence to fix. The same mistake in code costs a review, a revert and an explanation.</p>
+
+<h2>1. Plan first, and make the plan good</h2>
+<p>I do not let Claude write code until there is a written plan that I have read and agree with. A useful plan names the files it will touch, the order of the steps, and the risks. It is short enough to read in a few minutes.</p>
+<p>Here is a made-up example for a CSV export feature:</p>
+<pre><code># Plan: export orders to CSV
+
+## Goal
+Let a user download their orders as a CSV from the orders page.
+
+## Steps
+1. Add an ExportService that streams rows (no loading everything in memory)
+2. Add GET /orders/export, reusing the existing auth middleware
+3. Add a button to the orders page
+4. Tests: empty list, large list, user can only export their own orders
+
+## Out of scope
+Scheduled exports, other formats
+
+## Risks
+Very large accounts: stream and set a row cap</code></pre>
+<p>The "out of scope" section matters more than it looks. It stops a helpful assistant from quietly doing extra work that you then have to review.</p>
+<p>A plan also makes the PR easier to review later. The reviewer can read the plan, then check that the code does what it says. The same applies when you review your own work a week later.</p>
+
+<h2>2. Opus plans, Sonnet implements</h2>
+<p>Planning needs the most thinking: reading the code, weighing options, noticing what could go wrong. Implementation, once the plan exists, is closer to following instructions. So I use the strongest model for the first and a faster, cheaper one for the second.</p>
+<figure><img src="../images/cc-models.svg" alt="Opus produces a plan file, which I review. Sonnet then follows that plan to produce code and tests." width="720" height="225" /><figcaption>The plan file is the handoff between the two models.</figcaption></figure>
+<p>This only works because the plan is written down. If the plan lives in a chat, the second model has to guess it.</p>
+
+<h2>3. Context windows end, so write a handoff</h2>
+<p>Long tasks fill the context window. When that happens, quality drops and the session eventually has to be cut off. I do not try to squeeze in more. Before it is full, I ask for a markdown summary of what is done, what was decided and why, and what is left, then I start a new window from that file.</p>
+<figure><img src="../images/cc-handoff.svg" alt="A nearly full first context window writes a handoff note, which a second window uses as its starting point." width="720" height="190" /><figcaption>The knowledge lives in the file, not in the window.</figcaption></figure>
+<p>A good handoff note answers three questions for a reader who knows nothing: where are we, what did we decide, and what is the very next step.</p>
+
+<h2>4. Every feature gets a markdown note</h2>
+<p>When a feature is finished, I have a short note written for it: what it does, why it exists, the key files, and anything surprising. These notes live in the repo.</p>
+<figure><img src="../images/cc-notes.svg" alt="A folder of feature notes. A new session or any language model reads the relevant note before starting." width="720" height="270" /><figcaption>Context you can hand over in one file.</figcaption></figure>
+<p>The payoff comes weeks later. To build on a feature, I point Claude at its note instead of re-explaining it. It also helps any teammate, and it is the cheapest way I know to give an LLM good context.</p>
+
+<h2>5. Worktrees for parallel work</h2>
+<p>Real work gets interrupted. I am halfway through a feature when a bug comes in. Without worktrees, I would stash my changes, switch branches, and hope I can get back to where I was.</p>
+<p>A git worktree gives each branch its own folder. The feature keeps running in one, and the bugfix happens in the other.</p>
+<figure><img src="../images/cc-worktree.svg" alt="The main repository has two worktrees: one for a long-running feature and one for a small bugfix that merges first." width="720" height="205" /><figcaption>The bugfix ships without disturbing the feature.</figcaption></figure>
+<pre><code>git worktree add ../app-bugfix -b fix/login-redirect
+# fix, test, push, merge
+git worktree remove ../app-bugfix</code></pre>
+
+<h2>6. I use <code>gh</code> for GitHub</h2>
+<p>For pull requests, issues and checks I prefer the GitHub CLI (<code>gh</code>) over an MCP server. My impression is that it uses fewer tokens, because it returns only what I ask for and I do not load a set of tool descriptions I will not use. I have not measured this, so treat it as a preference, not a benchmark.</p>
+<div class="table-wrap"><table><thead><tr><th></th><th><code>gh</code> CLI</th><th>MCP server</th></tr></thead><tbody>
+<tr><td>Setup</td><td>Already installed and logged in for most developers</td><td>Needs a server and permissions</td></tr>
+<tr><td>Context cost</td><td>Output only</td><td>Tool descriptions plus output</td></tr>
+<tr><td>Best for</td><td>PRs, issues, checks, anything scriptable</td><td>Tools with no good CLI</td></tr>
+</tbody></table></div>
+<p>I still use MCP when a service has no good command line. It is a trade-off, not a rule.</p>
+
+<h2>7. Interrupt early</h2>
+<p>If Claude starts heading the wrong way, I stop it right away. Waiting to see if it recovers is tempting, but the further it goes, the more there is to undo, and the more the wrong approach ends up baked into later steps.</p>
+<figure><img src="../images/cc-interrupt.svg" alt="A short bar for an early interruption versus a long bar for letting a wrong direction run." width="720" height="185" /><figcaption>Illustrative, not measured.</figcaption></figure>
+<p>A short correction like "wrong file, use the existing service" costs almost nothing. If the direction was wrong because the plan was unclear, I fix the plan.</p>
+
+<h2>What still goes wrong</h2>
+<ul>
+<li><strong>Vague plans.</strong> If the plan is fuzzy, the code is fuzzy, however good the model is.</li>
+<li><strong>Skipping notes when in a hurry.</strong> That is when I need them most a week later.</li>
+<li><strong>Trusting a plan I did not really read.</strong> Reviewing it is my job.</li>
+</ul>
+
+<h2>If you want to try it</h2>
+<ul>
+<li>Next task, ask for a written plan and do not allow code until you approve it.</li>
+<li>Keep a <code>docs/features</code> folder and add one short note per feature.</li>
+<li>Try one worktree the next time something urgent interrupts you.</li>
+<li>Stop the session the moment it goes in the wrong direction.</li>
+</ul>
+<p>If you use Claude Code differently, I would like to hear what works for you on the <a href="../contact.html">contact page</a>. Boris Tane's <a href="https://boristane.com/blog/how-i-use-claude-code/">write-up of his own workflow</a> is also worth reading: he keeps one long session and annotates the plan directly, which is a different but equally careful approach.</p>
+      </article>
+    </main>
+
+    <footer class="main-footer">
+      <div class="footer-bottom">
+        <div class="container">
+          <p>&copy; 2025 Muhammad Osama. Made with ❤️ and lots of coffee.</p>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
