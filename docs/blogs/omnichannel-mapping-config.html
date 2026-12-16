@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3 Sales Channels Down, 20 to Go: Why We Built Integrations as Config Files - Muhammad Osama</title>
+    <meta name="description" content="Why I built Salla, Zid and WooCommerce integrations as mapping config files, so the next channel is cheap: hot reloading, API versions per merchant, and catching a bad mapping before production." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <meta name="theme-color" content="#070a12" />
+    <link rel="stylesheet" href="../style.css" />
+  </head>
+  <body>
+    <nav>
+      <div class="container nav-container">
+        <div class="logo">Muhammad Osama</div>
+        <ul class="navbar">
+          <li><a href="../index.html">Home</a></li>
+          <li><a href="../projects.html">Projects</a></li>
+          <li><a class="active" href="../blogs.html">Blogs</a></li>
+          <li><a href="../contact.html">Contact</a></li>
+        </ul>
+      </div>
+    </nav>
+
+    <main class="container">
+      <article class="post">
+        <a class="post-back" href="../blogs.html">&larr; All blogs</a>
+
+        <header class="post-header"><p class="post-meta">December 16, 2026 &middot; 9 min read</p><h1>3 Sales Channels Down, 20 to Go: Why We Built Integrations as Config Files</h1><p class="post-lede">One Orders service already speaks Salla, Zid and WooCommerce. Here is the design that should make the next channel a file, not a project.</p></header>
+<p>A merchant sells on Salla, on their own WooCommerce site, and on Zid. They do not want three dashboards. They want every order in one place, in one shape.</p>
+<p>At Rewaa I worked on the omnichannel platform that does this, starting with Salla, Zid and WooCommerce. Three channels are manageable either way. The trouble comes around the tenth, when every channel has its own code, its own bugs and its own release. So I designed for the tenth channel while building the first three.</p>
+<div class="callout"><strong>The short version:</strong> keep each channel's quirks in a mapping file, not in the Orders service. Load the files into memory and refresh them when they change, key them by channel and API version, and send every change through tests and a staged rollout before merchants see it.</div>
+
+<h2>The problem: every channel speaks its own language</h2>
+<p>All three channels describe the same thing, an order with items, a customer and a total. They just spell it differently.</p>
+<div class="table-wrap"><table><thead><tr><th>Meaning</th><th>Salla</th><th>Zid</th><th>WooCommerce</th></tr></thead><tbody><tr><td>Order number</td><td><code>reference_id</code></td><td><code>code</code></td><td><code>number</code></td></tr><tr><td>Items list</td><td><code>items</code></td><td><code>products</code></td><td><code>line_items</code></td></tr><tr><td>Order total</td><td><code>amount.total</code></td><td><code>order_total</code></td><td><code>total</code> (a string)</td></tr><tr><td>"Paid and in progress"</td><td><code>under_review</code></td><td><code>new</code></td><td><code>processing</code></td></tr></tbody></table></div>
+<p>These are simplified for the post; the real payloads are much bigger. The pattern is the real part: different names, different nesting, different types, and different words for the same status.</p>
+<p>The obvious way to build this is one integration per channel, each with its own parsing code. It works until the list grows.</p>
+<figure><img src="../images/omni-before-after.svg" alt="Before: Salla, Zid and WooCommerce each have their own parser code feeding an Orders service that knows every channel. After: three config files feed one mapping engine that feeds an Orders service that only knows one shape." width="720" height="350" /><figcaption>Before, the Orders service learned every channel. After, it learns none.</figcaption></figure>
+<p>With separate code per channel (and many more channels), a fix in one parser never reaches the others. A new developer has to learn twenty small dialects. And a channel changing a field name means a pull request, a review and a deploy of the Orders service, which has nothing to do with the change.</p>
+
+<h2>The idea: translate at the door</h2>
+<p>The Orders service should only ever see one shape: our own. Everything channel-specific happens before the order gets there.</p>
+<figure><img src="../images/omni-pipeline.svg" alt="A channel webhook goes into a mapping engine that uses a mapping config, produces a canonical order, and passes it to the Orders service." width="720" height="230" /><figcaption>The engine is the same for every channel. Only the config changes.</figcaption></figure>
+<p>The mapping for a channel is a file that says where each of our fields comes from. A trimmed example (the field names are illustrative):</p>
+<pre><code>{
+  "channel": "salla",
+  "apiVersion": "v2",
+  "order": {
+    "externalId":  "data.id",
+    "orderNumber": "data.reference_id",
+    "total":       { "path": "data.amount.total", "type": "money" },
+    "status": {
+      "path": "data.status.slug",
+      "map": { "under_review": "pending", "completed": "fulfilled" }
+    },
+    "items": {
+      "path": "data.items",
+      "each": {
+        "sku":       "sku",
+        "quantity":  { "path": "quantity",     "type": "integer" },
+        "unitPrice": { "path": "amount.price", "type": "money" }
+      }
+    }
+  }
+}</code></pre>
+<p>The engine that reads it is small, and it is written once:</p>
+<pre><code>function mapOrder(payload, mapping) {
+  const order = {};
+  for (const [field, rule] of Object.entries(mapping.order)) {
+    order[field] = applyRule(payload, rule); // path, type, status map, each
+  }
+  return order;
+}</code></pre>
+<p>With this design, adding a channel is mostly a new file plus tests. My estimate is about 90% less code per integration than writing a separate one. Three channels run on it today, and we have not built twenty. The point is that the design is ready for them.</p>
+<p>That moved the risk, though. When the mapping is data, three questions come up straight away. They are the ones I would ask a team that tells me this works.</p>
+
+<h2>Question 1: Salla changes its response tomorrow. Do you have to deploy?</h2>
+<p>No, and that is the point of keeping the mapping out of the code. The fix is an edit to <code>salla.json</code>. The harder question is the follow-up: how does a running service notice the edit without a restart?</p>
+<div class="table-wrap"><table><thead><tr><th>Option</th><th>Why or why not</th></tr></thead><tbody><tr><td>Mapping in code, redeploy</td><td>Safe and reviewed, but a field rename becomes a release of the whole Orders service.</td></tr><tr><td>Read the config on every webhook</td><td>Always fresh, but every order now waits on the config store.</td></tr><tr><td>Poll every few minutes</td><td>Simple, but orders keep arriving with the broken mapping until the next poll.</td></tr><tr><td><strong>Cache in memory, refresh on a change event</strong> (chosen)</td><td>Reads cost nothing, updates arrive in seconds, and a slow poll is a safety net if an event is missed.</td></tr></tbody></table></div>
+<figure><img src="../images/omni-hot-reload.svg" alt="An edited mapping is validated, saved as a new version in the config store, which publishes a change event. Each Orders instance swaps the new mapping into memory without restarting." width="720" height="300" /><figcaption>Validate before saving, then let every instance swap quietly.</figcaption></figure>
+<p>On startup, each instance loads every mapping into memory, compiled and ready to use. After that, a change event tells it which mapping moved to which version. It fetches the new one, checks it, and swaps it in.</p>
+<pre><code>class MappingStore {
+  private current = new Map&lt;string, CompiledMapping&gt;();
+
+  async onConfigChanged(key: string, version: number) {
+    try {
+      const raw = await configStore.get(key, version);
+      const compiled = compile(validate(raw));
+      this.current.set(key, compiled); // one atomic swap
+    } catch (err) {
+      alert(`mapping ${key} v${version} rejected`, err);
+      // keep serving the last good version
+    }
+  }
+
+  get(key: string) {
+    return this.current.get(key)!;
+  }
+}</code></pre>
+<p>Two details matter here. The swap replaces the whole compiled mapping in one step, so a webhook never sees half of an old mapping and half of a new one. And if the new version fails to load, the instance keeps the old one and raises an alert. A bad edit should never take orders down.</p>
+
+<h2>Question 2: Two merchants are on different API versions. Now what?</h2>
+<p>This happens whenever a channel ships a new API version. Some merchants are moved, some are not, and some apps installed long ago keep calling the old one for years. A single mapping per channel breaks somebody.</p>
+<div class="table-wrap"><table><thead><tr><th>Option</th><th>Why or why not</th></tr></thead><tbody><tr><td>One mapping, switch everyone at once</td><td>Merchants still on the old version break the moment you switch.</td></tr><tr><td>An <code>if (version === 2)</code> inside the code</td><td>Works, but this is the per-channel code we started with, back again.</td></tr><tr><td><strong>The version is part of the config key</strong> (chosen)</td><td>Each connection stores its version, and the engine picks the matching file.</td></tr></tbody></table></div>
+<figure><img src="../images/omni-versions.svg" alt="Merchant A on Salla v1, Merchant B on Salla v2 and Merchant C on Zid v1 go through a resolver that picks salla@v1, salla@v2 or zid@v1." width="720" height="310" /><figcaption>A resolver turns "channel + version" into the right file.</figcaption></figure>
+<p>Every merchant connection records which channel and API version it uses. When a webhook arrives, the resolver looks up that pair and returns the matching mapping. Merchants on different versions run side by side through the same engine.</p>
+<p>To keep the files short, a new version can <strong>extend</strong> the old one and only list what changed:</p>
+<pre><code>{
+  "channel": "salla",
+  "apiVersion": "v2",
+  "extends": "v1",
+  "order": {
+    "items": { "each": { "unitPrice": { "path": "price.amount" } } }
+  }
+}</code></pre>
+<p>If a channel changes one field, the diff is one line, and everything else is inherited. When no connection is left on <code>salla@v1</code>, a quick count tells you it is safe to delete. Until then it just sits there, costing nothing.</p>
+
+<h2>Question 3: What if someone maps quantity to price?</h2>
+<p>This is the one that worries me most. A mapping mistake does not crash. It produces orders that look fine and are wrong, and the first person to notice is a merchant looking at a bill. A config file has no compiler, so the checks have to be built on purpose.</p>
+<p>I use six gates, ordered from cheap to expensive.</p>
+<figure><img src="../images/omni-safety-gates.svg" alt="Six gates in a row: review, schema check, golden tests, shadow run, canary, everyone. The quantity-to-price mistake is caught at golden tests." width="720" height="250" /><figcaption>Most mistakes should die in the first three boxes.</figcaption></figure>
+<h3>1. Review it like code</h3>
+<p>Mapping files live in Git, and a change goes through a pull request like anything else. The reviewer sees a small diff, such as one path on one line.</p>
+<h3>2. Check the schema</h3>
+<p>Before a mapping can be saved, it is checked against our order shape. Every required field must be mapped, and each field must have the right type. <code>quantity</code> has to be an integer and <code>unitPrice</code> has to be money. A mapping that leaves out <code>total</code> is rejected on the spot.</p>
+<h3>3. Run golden tests</h3>
+<p>For every channel and version, we keep real payloads (with personal data removed) next to the order we expect them to produce. A test maps each payload and compares the result.</p>
+<pre><code>// expected: quantity 2, unitPrice 49.90
+// received: quantity 49.9, unitPrice 2
+
+FAIL  salla@v2  order-with-two-items.json
+  items[0].quantity: expected 2, got 49.9 (not an integer)</code></pre>
+<p>This is where the quantity-to-price mistake dies. One tip that matters: use samples where the numbers are all different. If a test order has a quantity of 1 and a price of 1, swapping them proves nothing.</p>
+<h3>4. Watch real traffic in shadow mode</h3>
+<p>Test payloads cannot cover everything a real store sends. So the new mapping runs on live webhooks next to the current one. Both outputs are compared and any difference is logged, but only the current one is saved. Merchants see nothing.</p>
+<h3>5. Roll out to a few merchants first</h3>
+<p>Next, the new version goes to a small group of merchants only. We watch the error and quarantine counts for that group. Rolling back means pointing them at the previous version, which is the same hot reload as before and takes seconds.</p>
+<h3>6. Keep a check at runtime</h3>
+<p>Even a good mapping meets a strange order one day. So every mapped order is checked against a rule that does not depend on any file: the items, shipping and discounts must add up to the total.</p>
+<pre><code>const expected =
+  sum(order.items.map(i =&gt; i.quantity * i.unitPrice))
+  + order.shipping - order.discount;
+
+if (Math.abs(expected - order.total) &gt; 0.01) {
+  quarantine(order); // held for review, not saved as a normal order
+}</code></pre>
+<p>This catches a swapped field even when every earlier gate missed it, because the arithmetic stops working. Quarantined orders wait in a queue for a person instead of reaching the merchant's books.</p>
+
+<h2>What config cannot do</h2>
+<p>I would be selling a fairy tale if I said everything fits in a file. Three honest limits:</p>
+<ul>
+<li><strong>Some channels are odd.</strong> A few need real logic, like splitting one field into two or calling another API to fill a gap. The mapping language has a short list of named transforms (money, dates, status maps, joins), plus a small hook in code for the exceptions. That hook is the other 10%.</li>
+<li><strong>Config is code without a compiler.</strong> A typo becomes a runtime bug. That is why the gates exist, and why I would not skip them to move faster.</li>
+<li><strong>It adds a layer.</strong> When an order looks wrong, you need to know which mapping produced it. Every mapped order now logs the channel, the API version and the config version it used.</li>
+</ul>
+
+<h2>What I learned</h2>
+<ul>
+<li><strong>Translate at the door.</strong> The core service should know one shape. Let one layer absorb every channel's quirks.</li>
+<li><strong>Treat config as production code.</strong> Review it, test it and roll it out in stages.</li>
+<li><strong>Swap, never half-update.</strong> Replace a whole mapping at once, and keep the old one if the new one fails.</li>
+<li><strong>Put the version in the key.</strong> You cannot move every merchant on the same day, so support both.</li>
+<li><strong>Test with different numbers.</strong> A sample where quantity equals price will pass a broken mapping.</li>
+<li><strong>Keep a check that needs no config.</strong> Totals that do not add up are the cheapest alarm you can build.</li>
+</ul>
+      </article>
+    </main>
+
+    <footer class="main-footer">
+      <div class="footer-bottom">
+        <div class="container">
+          <p>&copy; 2025 Muhammad Osama. Made with ❤️ and lots of coffee.</p>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
